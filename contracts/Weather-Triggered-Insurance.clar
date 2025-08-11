@@ -4,6 +4,7 @@
 (define-constant ERR-INVALID-WEATHER-DATA (err u103))
 (define-constant ERR-POLICY-EXPIRED (err u104))
 (define-constant ERR-ALREADY-CLAIMED (err u105))
+(define-constant ERR-INSUFFICIENT-BALANCE (err u106))
 
 (define-data-var contract-owner principal tx-sender)
 (define-data-var oracle-address principal tx-sender)
@@ -21,6 +22,7 @@
         weather-threshold: uint,
         claimed: bool,
         location-id: uint,
+        auto-renewal: bool,
     }
 )
 
@@ -83,6 +85,7 @@
         (coverage uint)
         (weather-threshold uint)
         (location-id uint)
+        (auto-renewal bool)
     )
     (let (
             (policy-id (var-get next-policy-id))
@@ -102,6 +105,7 @@
             weather-threshold: weather-threshold,
             claimed: false,
             location-id: location-id,
+            auto-renewal: auto-renewal,
         })
 
         (var-set next-policy-id (+ policy-id u1))
@@ -205,4 +209,61 @@
 
 (define-read-only (get-policy-duration)
     (ok (var-get policy-duration))
+)
+
+(define-public (toggle-auto-renewal (policy-id uint))
+    (let ((policy (unwrap! (get-policy policy-id) ERR-POLICY-NOT-FOUND)))
+        (asserts! (is-eq (get owner policy) tx-sender) ERR-NOT-AUTHORIZED)
+        (map-set policies { policy-id: policy-id }
+            (merge policy { auto-renewal: (not (get auto-renewal policy)) })
+        )
+        (ok (not (get auto-renewal policy)))
+    )
+)
+
+(define-public (renew-policy (policy-id uint))
+    (let (
+            (policy (unwrap! (get-policy policy-id) ERR-POLICY-NOT-FOUND))
+            (current-height (get-block-height))
+            (new-start-height current-height)
+            (new-end-height (+ current-height (var-get policy-duration)))
+        )
+        (asserts! (is-eq (get owner policy) tx-sender) ERR-NOT-AUTHORIZED)
+        (asserts! (get auto-renewal policy) ERR-NOT-AUTHORIZED)
+        (asserts! (>= current-height (- (get end-height policy) u10))
+            ERR-POLICY-EXPIRED
+        )
+        (try! (stx-transfer? (get premium policy) tx-sender (as-contract tx-sender)))
+
+        (map-set policies { policy-id: policy-id }
+            (merge policy {
+                start-height: new-start-height,
+                end-height: new-end-height,
+                claimed: false,
+            })
+        )
+        (ok true)
+    )
+)
+
+(define-read-only (check-renewal-eligibility (policy-id uint))
+    (match (get-policy policy-id)
+        policy-data (let (
+                (current-height (get-block-height))
+                (renewal-window (- (get end-height policy-data) u10))
+            )
+            (ok {
+                eligible: (and
+                    (get auto-renewal policy-data)
+                    (>= current-height renewal-window)
+                    (< current-height (get end-height policy-data))
+                    (not (get claimed policy-data))
+                ),
+                policy-id: policy-id,
+                renewal-window-start: renewal-window,
+                expiry: (get end-height policy-data),
+            })
+        )
+        ERR-POLICY-NOT-FOUND
+    )
 )
