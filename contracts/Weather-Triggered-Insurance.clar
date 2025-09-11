@@ -5,11 +5,15 @@
 (define-constant ERR-POLICY-EXPIRED (err u104))
 (define-constant ERR-ALREADY-CLAIMED (err u105))
 (define-constant ERR-INSUFFICIENT-BALANCE (err u106))
+(define-constant ERR-INVALID-RISK-FACTOR (err u107))
+(define-constant ERR-CONDITION-NOT-MET (err u108))
 
 (define-data-var contract-owner principal tx-sender)
 (define-data-var oracle-address principal tx-sender)
 (define-data-var minimum-premium uint u1000000)
 (define-data-var policy-duration uint u144)
+(define-data-var base-risk-multiplier uint u100)
+(define-data-var max-risk-multiplier uint u300)
 
 (define-map policies
     { policy-id: uint }
@@ -23,6 +27,9 @@
         claimed: bool,
         location-id: uint,
         auto-renewal: bool,
+        condition-type: uint,
+        rainfall-threshold: uint,
+        wind-threshold: uint,
     }
 )
 
@@ -34,6 +41,7 @@
     {
         temperature: uint,
         rainfall: uint,
+        wind-speed: uint,
     }
 )
 
@@ -43,6 +51,29 @@
         total-policies: uint,
         total-claims: uint,
         total-payouts: uint,
+    }
+)
+
+(define-map location-risk-factors
+    { location-id: uint }
+    {
+        historical-claim-rate: uint,
+        severity-multiplier: uint,
+        seasonal-risk-factor: uint,
+        last-updated: uint,
+    }
+)
+
+(define-map premium-calculations
+    {
+        location-id: uint,
+        coverage-amount: uint,
+        condition-type: uint,
+    }
+    {
+        base-premium: uint,
+        risk-adjusted-premium: uint,
+        risk-score: uint,
     }
 )
 
@@ -66,6 +97,22 @@
     (map-get? location-stats { location-id: location-id })
 )
 
+(define-read-only (get-location-risk-factors (location-id uint))
+    (map-get? location-risk-factors { location-id: location-id })
+)
+
+(define-read-only (get-premium-calculation
+        (location-id uint)
+        (coverage-amount uint)
+        (condition-type uint)
+    )
+    (map-get? premium-calculations {
+        location-id: location-id,
+        coverage-amount: coverage-amount,
+        condition-type: condition-type,
+    })
+)
+
 (define-public (set-oracle-address (new-oracle principal))
     (begin
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
@@ -80,12 +127,56 @@
     )
 )
 
+(define-public (calculate-risk-based-premium
+        (location-id uint)
+        (coverage-amount uint)
+        (condition-type uint)
+    )
+    (let (
+            (base-premium (/ (* coverage-amount u5) u100))
+            (risk-factors (default-to {
+                historical-claim-rate: u10,
+                severity-multiplier: u100,
+                seasonal-risk-factor: u100,
+                last-updated: u0,
+            }
+                (get-location-risk-factors location-id)
+            ))
+            (claim-rate (get historical-claim-rate risk-factors))
+            (severity (get severity-multiplier risk-factors))
+            (seasonal (get seasonal-risk-factor risk-factors))
+            (risk-score (/ (+ (* claim-rate u2) severity seasonal) u4))
+            (risk-multiplier (if (> risk-score (var-get max-risk-multiplier))
+                (var-get max-risk-multiplier)
+                (if (< risk-score (var-get base-risk-multiplier))
+                    (var-get base-risk-multiplier)
+                    risk-score
+                )
+            ))
+            (adjusted-premium (/ (* base-premium risk-multiplier) u100))
+        )
+        (map-set premium-calculations {
+            location-id: location-id,
+            coverage-amount: coverage-amount,
+            condition-type: condition-type,
+        } {
+            base-premium: base-premium,
+            risk-adjusted-premium: adjusted-premium,
+            risk-score: risk-score,
+        })
+        (ok adjusted-premium)
+    )
+)
+
 (define-public (purchase-policy
         (premium uint)
         (coverage uint)
         (weather-threshold uint)
         (location-id uint)
         (auto-renewal bool)
+        (condition-type uint)
+        (rainfall-threshold uint)
+        (wind-threshold uint)
     )
     (let (
             (policy-id (var-get next-policy-id))
@@ -94,6 +185,7 @@
         )
         (asserts! (>= premium (var-get minimum-premium)) ERR-INVALID-AMOUNT)
         (asserts! (> coverage premium) ERR-INVALID-AMOUNT)
+        (asserts! (<= condition-type u3) ERR-INVALID-AMOUNT)
         (try! (stx-transfer? premium tx-sender (as-contract tx-sender)))
 
         (map-set policies { policy-id: policy-id } {
@@ -106,6 +198,9 @@
             claimed: false,
             location-id: location-id,
             auto-renewal: auto-renewal,
+            condition-type: condition-type,
+            rainfall-threshold: rainfall-threshold,
+            wind-threshold: wind-threshold,
         })
 
         (var-set next-policy-id (+ policy-id u1))
@@ -117,10 +212,14 @@
         (location-id uint)
         (temperature uint)
         (rainfall uint)
+        (wind-speed uint)
     )
     (begin
         (asserts! (is-eq tx-sender (var-get oracle-address)) ERR-NOT-AUTHORIZED)
         (asserts! (and (>= temperature u0) (<= temperature u50000))
+            ERR-INVALID-WEATHER-DATA
+        )
+        (asserts! (and (>= wind-speed u0) (<= wind-speed u30000))
             ERR-INVALID-WEATHER-DATA
         )
         (map-set weather-data {
@@ -129,6 +228,7 @@
         } {
             temperature: temperature,
             rainfall: rainfall,
+            wind-speed: wind-speed,
         })
         (ok true)
     )
@@ -141,12 +241,13 @@
             (weather-info (unwrap! (get-weather (get location-id policy) current-height)
                 ERR-INVALID-WEATHER-DATA
             ))
+            (condition-met (check-conditions policy weather-info))
         )
         (asserts! (is-eq (get owner policy) tx-sender) ERR-NOT-AUTHORIZED)
         (asserts! (not (get claimed policy)) ERR-ALREADY-CLAIMED)
         (asserts! (<= current-height (get end-height policy)) ERR-POLICY-EXPIRED)
 
-        (if (> (get temperature weather-info) (get weather-threshold policy))
+        (if condition-met
             (begin
                 (try! (as-contract (stx-transfer? (get coverage policy) tx-sender (get owner policy))))
                 (map-set policies { policy-id: policy-id }
@@ -154,7 +255,7 @@
                 )
                 (ok true)
             )
-            (err u1)
+            ERR-CONDITION-NOT-MET
         )
     )
 )
@@ -163,11 +264,92 @@
     stacks-block-height
 )
 
+(define-private (check-conditions
+        (policy {
+            owner: principal,
+            premium: uint,
+            coverage: uint,
+            start-height: uint,
+            end-height: uint,
+            weather-threshold: uint,
+            claimed: bool,
+            location-id: uint,
+            auto-renewal: bool,
+            condition-type: uint,
+            rainfall-threshold: uint,
+            wind-threshold: uint,
+        })
+        (weather-info {
+            temperature: uint,
+            rainfall: uint,
+            wind-speed: uint,
+        })
+    )
+    (let ((condition-type (get condition-type policy)))
+        (if (is-eq condition-type u1)
+            (> (get temperature weather-info) (get weather-threshold policy))
+            (if (is-eq condition-type u2)
+                (> (get rainfall weather-info) (get rainfall-threshold policy))
+                (if (is-eq condition-type u3)
+                    (> (get wind-speed weather-info) (get wind-threshold policy))
+                    (and
+                        (> (get temperature weather-info)
+                            (get weather-threshold policy)
+                        )
+                        (> (get rainfall weather-info)
+                            (get rainfall-threshold policy)
+                        )
+                    )
+                )
+            )
+        )
+    )
+)
+
 (define-public (update-policy-duration (new-duration uint))
     (begin
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
         (asserts! (> new-duration u0) ERR-INVALID-AMOUNT)
         (ok (var-set policy-duration new-duration))
+    )
+)
+
+(define-public (update-location-risk-factors
+        (location-id uint)
+        (claim-rate uint)
+        (severity-multiplier uint)
+        (seasonal-factor uint)
+    )
+    (begin
+        (asserts! (is-eq tx-sender (var-get oracle-address)) ERR-NOT-AUTHORIZED)
+        (asserts! (<= claim-rate u100) ERR-INVALID-RISK-FACTOR)
+        (asserts! (<= severity-multiplier u500) ERR-INVALID-RISK-FACTOR)
+        (asserts! (<= seasonal-factor u200) ERR-INVALID-RISK-FACTOR)
+        (map-set location-risk-factors { location-id: location-id } {
+            historical-claim-rate: claim-rate,
+            severity-multiplier: severity-multiplier,
+            seasonal-risk-factor: seasonal-factor,
+            last-updated: (get-block-height),
+        })
+        (ok true)
+    )
+)
+
+(define-public (update-risk-multipliers
+        (base-multiplier uint)
+        (max-multiplier uint)
+    )
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (asserts! (and (>= base-multiplier u50) (<= base-multiplier u150))
+            ERR-INVALID-RISK-FACTOR
+        )
+        (asserts! (and (>= max-multiplier u200) (<= max-multiplier u500))
+            ERR-INVALID-RISK-FACTOR
+        )
+        (var-set base-risk-multiplier base-multiplier)
+        (var-set max-risk-multiplier max-multiplier)
+        (ok true)
     )
 )
 
@@ -209,6 +391,14 @@
 
 (define-read-only (get-policy-duration)
     (ok (var-get policy-duration))
+)
+
+(define-read-only (get-base-risk-multiplier)
+    (ok (var-get base-risk-multiplier))
+)
+
+(define-read-only (get-max-risk-multiplier)
+    (ok (var-get max-risk-multiplier))
 )
 
 (define-public (toggle-auto-renewal (policy-id uint))
