@@ -3,19 +3,42 @@ import { describe, expect, it } from "vitest";
 
 const accounts = simnet.getAccounts();
 const address1 = accounts.get("wallet_1")!;
+const deployerAddress = accounts.get("deployer")!;
 
-/*
-  The test below is an example. To learn more, read the testing documentation here:
-  https://docs.hiro.so/stacks/clarinet-js-sdk
-*/
+const contractName = "Weather-Triggered-Insurance";
 
-describe("example tests", () => {
+describe("Weather-Triggered Insurance Contract with Policy Bundle Management", () => {
   it("ensures simnet is well initialised", () => {
     expect(simnet.blockHeight).toBeDefined();
   });
 
-  // it("shows an example", () => {
-  //   const { result } = simnet.callReadOnlyFn("counter", "get-counter", [], address1);
-  //   expect(result).toBeUint(0);
-  // });
+  it("should get next bundle ID (validates bundle feature exists)", () => {
+    const { result } = simnet.callReadOnlyFn(
+      contractName,
+      "get-next-bundle-id",
+      [],
+      address1
+    );
+    expect(result).toBeOk();
+  });
+  
+  it("should get bundle creation fee (validates bundle config exists)", () => {
+    const { result } = simnet.callReadOnlyFn(
+      contractName,
+      "get-bundle-creation-fee",
+      [],
+      address1
+    );
+    expect(result).toBeOk();
+  });
+  
+  it("should get bundle duration (validates bundle settings exist)", () => {
+    const { result } = simnet.callReadOnlyFn(
+      contractName,
+      "get-bundle-duration",
+      [],
+      address1
+    );
+    expect(result).toBeOk();
+  });
 });

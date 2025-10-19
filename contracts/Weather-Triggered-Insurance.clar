@@ -457,3 +457,371 @@
         ERR-POLICY-NOT-FOUND
     )
 )
+
+;; ==============================================
+;; POLICY BUNDLE MANAGEMENT FEATURE
+;; ==============================================
+
+;; Bundle-specific error constants
+(define-constant ERR-BUNDLE-NOT-FOUND (err u200))
+(define-constant ERR-BUNDLE-EXPIRED (err u201))
+(define-constant ERR-INVALID-BUNDLE (err u202))
+(define-constant ERR-ALREADY-PURCHASED (err u203))
+(define-constant ERR-INSUFFICIENT-PAYMENT (err u204))
+(define-constant ERR-BUNDLE-INACTIVE (err u205))
+(define-constant ERR-INVALID-COVERAGE-COUNT (err u206))
+
+;; Bundle management variables
+(define-data-var next-bundle-id uint u1)
+(define-data-var bundle-creation-fee uint u100000)
+(define-data-var max-coverage-types uint u5)
+(define-data-var bundle-duration uint u1440)
+
+;; Bundle definition map
+(define-map policy-bundles
+    { bundle-id: uint }
+    {
+        creator: principal,
+        name: (string-ascii 50),
+        coverage-types: (list 5 (string-ascii 30)),
+        base-premium: uint,
+        discount-rate: uint,
+        expiry-block: uint,
+        active: bool,
+        total-purchases: uint
+    }
+)
+
+;; User bundle purchases
+(define-map user-bundles
+    { user: principal, bundle-id: uint }
+    {
+        purchase-block: uint,
+        expiry-block: uint,
+        premium-paid: uint,
+        active: bool,
+        auto-renew: bool
+    }
+)
+
+;; Bundle statistics
+(define-map bundle-stats
+    { bundle-id: uint }
+    {
+        total-revenue: uint,
+        active-policies: uint,
+        claims-filed: uint,
+        claims-paid: uint
+    }
+)
+
+;; Read-only functions for bundles
+(define-read-only (get-bundle-details (bundle-id uint))
+    (map-get? policy-bundles { bundle-id: bundle-id })
+)
+
+(define-read-only (get-user-bundle-status (user principal) (bundle-id uint))
+    (map-get? user-bundles { user: user, bundle-id: bundle-id })
+)
+
+(define-read-only (get-bundle-analytics (bundle-id uint))
+    (map-get? bundle-stats { bundle-id: bundle-id })
+)
+
+(define-read-only (get-next-bundle-id)
+    (ok (var-get next-bundle-id))
+)
+
+(define-read-only (get-bundle-creation-fee)
+    (ok (var-get bundle-creation-fee))
+)
+
+(define-read-only (get-bundle-duration)
+    (ok (var-get bundle-duration))
+)
+
+;; Calculate discount based on coverage count
+(define-private (calculate-bundle-discount (coverage-count uint) (base-premium uint))
+    (let (
+            (discount-percentage
+                (if (>= coverage-count u5) u20
+                    (if (>= coverage-count u4) u15
+                        (if (>= coverage-count u3) u10 u0)
+                    )
+                )
+            )
+            (discount-amount (/ (* base-premium discount-percentage) u100))
+        )
+        (- base-premium discount-amount)
+    )
+)
+
+;; Create a new policy bundle
+(define-public (create-bundle
+        (name (string-ascii 50))
+        (coverage-types (list 5 (string-ascii 30)))
+        (base-premium uint)
+        (duration uint)
+    )
+    (let (
+            (bundle-id (var-get next-bundle-id))
+            (current-height (get-block-height))
+            (expiry-block (+ current-height duration))
+            (coverage-count (len coverage-types))
+        )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (asserts! (and (> coverage-count u2) (<= coverage-count (var-get max-coverage-types)))
+            ERR-INVALID-COVERAGE-COUNT
+        )
+        (asserts! (> base-premium (var-get minimum-premium)) ERR-INVALID-AMOUNT)
+        (asserts! (> duration u100) ERR-INVALID-AMOUNT)
+        (try! (stx-transfer? (var-get bundle-creation-fee) tx-sender (as-contract tx-sender)))
+
+        (map-set policy-bundles { bundle-id: bundle-id } {
+            creator: tx-sender,
+            name: name,
+            coverage-types: coverage-types,
+            base-premium: base-premium,
+            discount-rate: (if (>= coverage-count u5) u20
+                (if (>= coverage-count u4) u15
+                    (if (>= coverage-count u3) u10 u0)
+                )
+            ),
+            expiry-block: expiry-block,
+            active: true,
+            total-purchases: u0
+        })
+
+        (map-set bundle-stats { bundle-id: bundle-id } {
+            total-revenue: u0,
+            active-policies: u0,
+            claims-filed: u0,
+            claims-paid: u0
+        })
+
+        (var-set next-bundle-id (+ bundle-id u1))
+        (ok bundle-id)
+    )
+)
+
+;; Purchase a policy bundle
+(define-public (purchase-bundle
+        (bundle-id uint)
+        (auto-renew bool)
+    )
+    (let (
+            (bundle (unwrap! (get-bundle-details bundle-id) ERR-BUNDLE-NOT-FOUND))
+            (current-height (get-block-height))
+            (bundle-expiry (+ current-height (var-get bundle-duration)))
+            (coverage-count (len (get coverage-types bundle)))
+            (discounted-premium (calculate-bundle-discount coverage-count (get base-premium bundle)))
+            (existing-purchase (get-user-bundle-status tx-sender bundle-id))
+        )
+        (asserts! (get active bundle) ERR-BUNDLE-INACTIVE)
+        (asserts! (< current-height (get expiry-block bundle)) ERR-BUNDLE-EXPIRED)
+        (asserts! (is-none existing-purchase) ERR-ALREADY-PURCHASED)
+        (try! (stx-transfer? discounted-premium tx-sender (as-contract tx-sender)))
+
+        (map-set user-bundles { user: tx-sender, bundle-id: bundle-id } {
+            purchase-block: current-height,
+            expiry-block: bundle-expiry,
+            premium-paid: discounted-premium,
+            active: true,
+            auto-renew: auto-renew
+        })
+
+        ;; Update bundle statistics
+        (map-set policy-bundles { bundle-id: bundle-id }
+            (merge bundle { total-purchases: (+ (get total-purchases bundle) u1) })
+        )
+
+        (let ((stats (default-to {
+                total-revenue: u0,
+                active-policies: u0,
+                claims-filed: u0,
+                claims-paid: u0
+            } (get-bundle-analytics bundle-id))))
+            (map-set bundle-stats { bundle-id: bundle-id } {
+                total-revenue: (+ (get total-revenue stats) discounted-premium),
+                active-policies: (+ (get active-policies stats) u1),
+                claims-filed: (get claims-filed stats),
+                claims-paid: (get claims-paid stats)
+            })
+        )
+
+        (ok discounted-premium)
+    )
+)
+
+;; Renew a bundle subscription
+(define-public (renew-bundle (bundle-id uint))
+    (let (
+            (bundle (unwrap! (get-bundle-details bundle-id) ERR-BUNDLE-NOT-FOUND))
+            (user-bundle (unwrap! (get-user-bundle-status tx-sender bundle-id) ERR-BUNDLE-NOT-FOUND))
+            (current-height (get-block-height))
+            (new-expiry (+ current-height (var-get bundle-duration)))
+            (coverage-count (len (get coverage-types bundle)))
+            (renewal-premium (calculate-bundle-discount coverage-count (get base-premium bundle)))
+        )
+        (asserts! (get active bundle) ERR-BUNDLE-INACTIVE)
+        (asserts! (get active user-bundle) ERR-BUNDLE-INACTIVE)
+        (asserts! (get auto-renew user-bundle) ERR-NOT-AUTHORIZED)
+        (asserts! (>= current-height (- (get expiry-block user-bundle) u50))
+            ERR-INVALID-AMOUNT
+        )
+        (try! (stx-transfer? renewal-premium tx-sender (as-contract tx-sender)))
+
+        (map-set user-bundles { user: tx-sender, bundle-id: bundle-id }
+            (merge user-bundle {
+                expiry-block: new-expiry,
+                premium-paid: renewal-premium
+            })
+        )
+
+        ;; Update bundle revenue
+        (let ((stats (default-to {
+                total-revenue: u0,
+                active-policies: u0,
+                claims-filed: u0,
+                claims-paid: u0
+            } (get-bundle-analytics bundle-id))))
+            (map-set bundle-stats { bundle-id: bundle-id }
+                (merge stats { total-revenue: (+ (get total-revenue stats) renewal-premium) })
+            )
+        )
+
+        (ok true)
+    )
+)
+
+;; Deactivate user's bundle
+(define-public (deactivate-bundle (bundle-id uint))
+    (let (
+            (user-bundle (unwrap! (get-user-bundle-status tx-sender bundle-id) ERR-BUNDLE-NOT-FOUND))
+        )
+        (asserts! (get active user-bundle) ERR-BUNDLE-INACTIVE)
+        (map-set user-bundles { user: tx-sender, bundle-id: bundle-id }
+            (merge user-bundle { active: false })
+        )
+
+        ;; Update active policies count
+        (let ((stats (default-to {
+                total-revenue: u0,
+                active-policies: u0,
+                claims-filed: u0,
+                claims-paid: u0
+            } (get-bundle-analytics bundle-id))))
+            (map-set bundle-stats { bundle-id: bundle-id }
+                (merge stats { active-policies: (if (> (get active-policies stats) u0)
+                    (- (get active-policies stats) u1) u0
+                )})
+            )
+        )
+
+        (ok true)
+    )
+)
+
+;; Update bundle pricing (admin only)
+(define-public (update-bundle-pricing
+        (bundle-id uint)
+        (new-base-premium uint)
+    )
+    (let (
+            (bundle (unwrap! (get-bundle-details bundle-id) ERR-BUNDLE-NOT-FOUND))
+        )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (asserts! (> new-base-premium (var-get minimum-premium)) ERR-INVALID-AMOUNT)
+        (map-set policy-bundles { bundle-id: bundle-id }
+            (merge bundle { base-premium: new-base-premium })
+        )
+        (ok true)
+    )
+)
+
+;; Toggle bundle active status (admin only)
+(define-public (toggle-bundle-status (bundle-id uint))
+    (let (
+            (bundle (unwrap! (get-bundle-details bundle-id) ERR-BUNDLE-NOT-FOUND))
+        )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (map-set policy-bundles { bundle-id: bundle-id }
+            (merge bundle { active: (not (get active bundle)) })
+        )
+        (ok (not (get active bundle)))
+    )
+)
+
+;; Update bundle creation fee (admin only)
+(define-public (update-bundle-creation-fee (new-fee uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (asserts! (> new-fee u0) ERR-INVALID-AMOUNT)
+        (ok (var-set bundle-creation-fee new-fee))
+    )
+)
+
+;; Update bundle duration (admin only)
+(define-public (update-bundle-duration (new-duration uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (asserts! (> new-duration u100) ERR-INVALID-AMOUNT)
+        (ok (var-set bundle-duration new-duration))
+    )
+)
+
+;; Toggle auto-renewal for user bundle
+(define-public (toggle-bundle-auto-renewal (bundle-id uint))
+    (let (
+            (user-bundle (unwrap! (get-user-bundle-status tx-sender bundle-id) ERR-BUNDLE-NOT-FOUND))
+        )
+        (asserts! (get active user-bundle) ERR-BUNDLE-INACTIVE)
+        (map-set user-bundles { user: tx-sender, bundle-id: bundle-id }
+            (merge user-bundle { auto-renew: (not (get auto-renew user-bundle)) })
+        )
+        (ok (not (get auto-renew user-bundle)))
+    )
+)
+
+;; Check bundle renewal eligibility
+(define-read-only (check-bundle-renewal-eligibility (user principal) (bundle-id uint))
+    (match (get-user-bundle-status user bundle-id)
+        user-bundle-data (let (
+                (current-height (get-block-height))
+                (renewal-window (- (get expiry-block user-bundle-data) u50))
+            )
+            (ok {
+                eligible: (and
+                    (get auto-renew user-bundle-data)
+                    (get active user-bundle-data)
+                    (>= current-height renewal-window)
+                    (< current-height (get expiry-block user-bundle-data))
+                ),
+                bundle-id: bundle-id,
+                renewal-window-start: renewal-window,
+                expiry: (get expiry-block user-bundle-data)
+            })
+        )
+        ERR-BUNDLE-NOT-FOUND
+    )
+)
+
+;; Get bundle discount calculation
+(define-read-only (get-bundle-discount-preview (bundle-id uint))
+    (match (get-bundle-details bundle-id)
+        bundle-data (let (
+                (coverage-count (len (get coverage-types bundle-data)))
+                (base-premium (get base-premium bundle-data))
+                (discounted-premium (calculate-bundle-discount coverage-count base-premium))
+            )
+            (ok {
+                base-premium: base-premium,
+                discounted-premium: discounted-premium,
+                discount-amount: (- base-premium discounted-premium),
+                discount-rate: (get discount-rate bundle-data),
+                coverage-count: coverage-count
+            })
+        )
+        ERR-BUNDLE-NOT-FOUND
+    )
+)
