@@ -10,6 +10,7 @@
 
 (define-data-var contract-owner principal tx-sender)
 (define-data-var oracle-address principal tx-sender)
+(define-data-var treasury-recipient principal tx-sender)
 (define-data-var minimum-premium uint u1000000)
 (define-data-var policy-duration uint u144)
 (define-data-var base-risk-multiplier uint u100)
@@ -488,19 +489,22 @@
         discount-rate: uint,
         expiry-block: uint,
         active: bool,
-        total-purchases: uint
+        total-purchases: uint,
     }
 )
 
 ;; User bundle purchases
 (define-map user-bundles
-    { user: principal, bundle-id: uint }
+    {
+        user: principal,
+        bundle-id: uint,
+    }
     {
         purchase-block: uint,
         expiry-block: uint,
         premium-paid: uint,
         active: bool,
-        auto-renew: bool
+        auto-renew: bool,
     }
 )
 
@@ -511,7 +515,7 @@
         total-revenue: uint,
         active-policies: uint,
         claims-filed: uint,
-        claims-paid: uint
+        claims-paid: uint,
     }
 )
 
@@ -520,8 +524,14 @@
     (map-get? policy-bundles { bundle-id: bundle-id })
 )
 
-(define-read-only (get-user-bundle-status (user principal) (bundle-id uint))
-    (map-get? user-bundles { user: user, bundle-id: bundle-id })
+(define-read-only (get-user-bundle-status
+        (user principal)
+        (bundle-id uint)
+    )
+    (map-get? user-bundles {
+        user: user,
+        bundle-id: bundle-id,
+    })
 )
 
 (define-read-only (get-bundle-analytics (bundle-id uint))
@@ -541,15 +551,21 @@
 )
 
 ;; Calculate discount based on coverage count
-(define-private (calculate-bundle-discount (coverage-count uint) (base-premium uint))
+(define-private (calculate-bundle-discount
+        (coverage-count uint)
+        (base-premium uint)
+    )
     (let (
-            (discount-percentage
-                (if (>= coverage-count u5) u20
-                    (if (>= coverage-count u4) u15
-                        (if (>= coverage-count u3) u10 u0)
+            (discount-percentage (if (>= coverage-count u5)
+                u20
+                (if (>= coverage-count u4)
+                    u15
+                    (if (>= coverage-count u3)
+                        u10
+                        u0
                     )
                 )
-            )
+            ))
             (discount-amount (/ (* base-premium discount-percentage) u100))
         )
         (- base-premium discount-amount)
@@ -570,33 +586,41 @@
             (coverage-count (len coverage-types))
         )
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
-        (asserts! (and (> coverage-count u2) (<= coverage-count (var-get max-coverage-types)))
+        (asserts!
+            (and (> coverage-count u2) (<= coverage-count (var-get max-coverage-types)))
             ERR-INVALID-COVERAGE-COUNT
         )
         (asserts! (> base-premium (var-get minimum-premium)) ERR-INVALID-AMOUNT)
         (asserts! (> duration u100) ERR-INVALID-AMOUNT)
-        (try! (stx-transfer? (var-get bundle-creation-fee) tx-sender (as-contract tx-sender)))
+        (try! (stx-transfer? (var-get bundle-creation-fee) tx-sender
+            (as-contract tx-sender)
+        ))
 
         (map-set policy-bundles { bundle-id: bundle-id } {
             creator: tx-sender,
             name: name,
             coverage-types: coverage-types,
             base-premium: base-premium,
-            discount-rate: (if (>= coverage-count u5) u20
-                (if (>= coverage-count u4) u15
-                    (if (>= coverage-count u3) u10 u0)
+            discount-rate: (if (>= coverage-count u5)
+                u20
+                (if (>= coverage-count u4)
+                    u15
+                    (if (>= coverage-count u3)
+                        u10
+                        u0
+                    )
                 )
             ),
             expiry-block: expiry-block,
             active: true,
-            total-purchases: u0
+            total-purchases: u0,
         })
 
         (map-set bundle-stats { bundle-id: bundle-id } {
             total-revenue: u0,
             active-policies: u0,
             claims-filed: u0,
-            claims-paid: u0
+            claims-paid: u0,
         })
 
         (var-set next-bundle-id (+ bundle-id u1))
@@ -622,12 +646,15 @@
         (asserts! (is-none existing-purchase) ERR-ALREADY-PURCHASED)
         (try! (stx-transfer? discounted-premium tx-sender (as-contract tx-sender)))
 
-        (map-set user-bundles { user: tx-sender, bundle-id: bundle-id } {
+        (map-set user-bundles {
+            user: tx-sender,
+            bundle-id: bundle-id,
+        } {
             purchase-block: current-height,
             expiry-block: bundle-expiry,
             premium-paid: discounted-premium,
             active: true,
-            auto-renew: auto-renew
+            auto-renew: auto-renew,
         })
 
         ;; Update bundle statistics
@@ -639,13 +666,15 @@
                 total-revenue: u0,
                 active-policies: u0,
                 claims-filed: u0,
-                claims-paid: u0
-            } (get-bundle-analytics bundle-id))))
+                claims-paid: u0,
+            }
+                (get-bundle-analytics bundle-id)
+            )))
             (map-set bundle-stats { bundle-id: bundle-id } {
                 total-revenue: (+ (get total-revenue stats) discounted-premium),
                 active-policies: (+ (get active-policies stats) u1),
                 claims-filed: (get claims-filed stats),
-                claims-paid: (get claims-paid stats)
+                claims-paid: (get claims-paid stats),
             })
         )
 
@@ -657,7 +686,9 @@
 (define-public (renew-bundle (bundle-id uint))
     (let (
             (bundle (unwrap! (get-bundle-details bundle-id) ERR-BUNDLE-NOT-FOUND))
-            (user-bundle (unwrap! (get-user-bundle-status tx-sender bundle-id) ERR-BUNDLE-NOT-FOUND))
+            (user-bundle (unwrap! (get-user-bundle-status tx-sender bundle-id)
+                ERR-BUNDLE-NOT-FOUND
+            ))
             (current-height (get-block-height))
             (new-expiry (+ current-height (var-get bundle-duration)))
             (coverage-count (len (get coverage-types bundle)))
@@ -671,10 +702,13 @@
         )
         (try! (stx-transfer? renewal-premium tx-sender (as-contract tx-sender)))
 
-        (map-set user-bundles { user: tx-sender, bundle-id: bundle-id }
+        (map-set user-bundles {
+            user: tx-sender,
+            bundle-id: bundle-id,
+        }
             (merge user-bundle {
                 expiry-block: new-expiry,
-                premium-paid: renewal-premium
+                premium-paid: renewal-premium,
             })
         )
 
@@ -683,8 +717,10 @@
                 total-revenue: u0,
                 active-policies: u0,
                 claims-filed: u0,
-                claims-paid: u0
-            } (get-bundle-analytics bundle-id))))
+                claims-paid: u0,
+            }
+                (get-bundle-analytics bundle-id)
+            )))
             (map-set bundle-stats { bundle-id: bundle-id }
                 (merge stats { total-revenue: (+ (get total-revenue stats) renewal-premium) })
             )
@@ -696,11 +732,14 @@
 
 ;; Deactivate user's bundle
 (define-public (deactivate-bundle (bundle-id uint))
-    (let (
-            (user-bundle (unwrap! (get-user-bundle-status tx-sender bundle-id) ERR-BUNDLE-NOT-FOUND))
-        )
+    (let ((user-bundle (unwrap! (get-user-bundle-status tx-sender bundle-id)
+            ERR-BUNDLE-NOT-FOUND
+        )))
         (asserts! (get active user-bundle) ERR-BUNDLE-INACTIVE)
-        (map-set user-bundles { user: tx-sender, bundle-id: bundle-id }
+        (map-set user-bundles {
+            user: tx-sender,
+            bundle-id: bundle-id,
+        }
             (merge user-bundle { active: false })
         )
 
@@ -709,13 +748,16 @@
                 total-revenue: u0,
                 active-policies: u0,
                 claims-filed: u0,
-                claims-paid: u0
-            } (get-bundle-analytics bundle-id))))
+                claims-paid: u0,
+            }
+                (get-bundle-analytics bundle-id)
+            )))
             (map-set bundle-stats { bundle-id: bundle-id }
                 (merge stats { active-policies: (if (> (get active-policies stats) u0)
-                    (- (get active-policies stats) u1) u0
-                )})
-            )
+                    (- (get active-policies stats) u1)
+                    u0
+                ) }
+                ))
         )
 
         (ok true)
@@ -727,11 +769,11 @@
         (bundle-id uint)
         (new-base-premium uint)
     )
-    (let (
-            (bundle (unwrap! (get-bundle-details bundle-id) ERR-BUNDLE-NOT-FOUND))
-        )
+    (let ((bundle (unwrap! (get-bundle-details bundle-id) ERR-BUNDLE-NOT-FOUND)))
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
-        (asserts! (> new-base-premium (var-get minimum-premium)) ERR-INVALID-AMOUNT)
+        (asserts! (> new-base-premium (var-get minimum-premium))
+            ERR-INVALID-AMOUNT
+        )
         (map-set policy-bundles { bundle-id: bundle-id }
             (merge bundle { base-premium: new-base-premium })
         )
@@ -741,9 +783,7 @@
 
 ;; Toggle bundle active status (admin only)
 (define-public (toggle-bundle-status (bundle-id uint))
-    (let (
-            (bundle (unwrap! (get-bundle-details bundle-id) ERR-BUNDLE-NOT-FOUND))
-        )
+    (let ((bundle (unwrap! (get-bundle-details bundle-id) ERR-BUNDLE-NOT-FOUND)))
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
         (map-set policy-bundles { bundle-id: bundle-id }
             (merge bundle { active: (not (get active bundle)) })
@@ -772,11 +812,14 @@
 
 ;; Toggle auto-renewal for user bundle
 (define-public (toggle-bundle-auto-renewal (bundle-id uint))
-    (let (
-            (user-bundle (unwrap! (get-user-bundle-status tx-sender bundle-id) ERR-BUNDLE-NOT-FOUND))
-        )
+    (let ((user-bundle (unwrap! (get-user-bundle-status tx-sender bundle-id)
+            ERR-BUNDLE-NOT-FOUND
+        )))
         (asserts! (get active user-bundle) ERR-BUNDLE-INACTIVE)
-        (map-set user-bundles { user: tx-sender, bundle-id: bundle-id }
+        (map-set user-bundles {
+            user: tx-sender,
+            bundle-id: bundle-id,
+        }
             (merge user-bundle { auto-renew: (not (get auto-renew user-bundle)) })
         )
         (ok (not (get auto-renew user-bundle)))
@@ -784,7 +827,10 @@
 )
 
 ;; Check bundle renewal eligibility
-(define-read-only (check-bundle-renewal-eligibility (user principal) (bundle-id uint))
+(define-read-only (check-bundle-renewal-eligibility
+        (user principal)
+        (bundle-id uint)
+    )
     (match (get-user-bundle-status user bundle-id)
         user-bundle-data (let (
                 (current-height (get-block-height))
@@ -799,7 +845,7 @@
                 ),
                 bundle-id: bundle-id,
                 renewal-window-start: renewal-window,
-                expiry: (get expiry-block user-bundle-data)
+                expiry: (get expiry-block user-bundle-data),
             })
         )
         ERR-BUNDLE-NOT-FOUND
@@ -819,9 +865,38 @@
                 discounted-premium: discounted-premium,
                 discount-amount: (- base-premium discounted-premium),
                 discount-rate: (get discount-rate bundle-data),
-                coverage-count: coverage-count
+                coverage-count: coverage-count,
             })
         )
         ERR-BUNDLE-NOT-FOUND
+    )
+)
+
+(define-read-only (get-treasury-recipient)
+    (ok (var-get treasury-recipient))
+)
+
+(define-read-only (get-contract-balance)
+    (ok (stx-get-balance (as-contract tx-sender)))
+)
+
+(define-public (set-treasury-recipient (new-recipient principal))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (ok (var-set treasury-recipient new-recipient))
+    )
+)
+
+(define-public (withdraw-treasury (amount uint))
+    (let (
+            (contract-principal (as-contract tx-sender))
+            (balance (stx-get-balance contract-principal))
+            (recipient (var-get treasury-recipient))
+        )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+        (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+        (asserts! (<= amount balance) ERR-INSUFFICIENT-BALANCE)
+        (try! (as-contract (stx-transfer? amount tx-sender recipient)))
+        (ok true)
     )
 )

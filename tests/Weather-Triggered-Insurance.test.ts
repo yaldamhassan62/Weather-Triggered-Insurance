@@ -19,7 +19,7 @@ describe("Weather-Triggered Insurance Contract with Policy Bundle Management", (
       [],
       address1
     );
-    expect(result).toBeOk();
+    expect(result).toBeOk(result.value);
   });
   
   it("should get bundle creation fee (validates bundle config exists)", () => {
@@ -29,7 +29,7 @@ describe("Weather-Triggered Insurance Contract with Policy Bundle Management", (
       [],
       address1
     );
-    expect(result).toBeOk();
+    expect(result).toBeOk(result.value);
   });
   
   it("should get bundle duration (validates bundle settings exist)", () => {
@@ -39,6 +39,6 @@ describe("Weather-Triggered Insurance Contract with Policy Bundle Management", (
       [],
       address1
     );
-    expect(result).toBeOk();
+    expect(result).toBeOk(result.value);
   });
 });
